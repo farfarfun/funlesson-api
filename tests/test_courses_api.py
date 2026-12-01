@@ -124,3 +124,38 @@ def test_rejects_unsupported_course_and_full_queue(tmp_path, monkeypatch):
         for index in range(storage.MAX_ACTIVE_JOBS):
             assert storage.create_job(str(index), url)
         assert client.post("/api/courses", json={"url": url}).status_code == 429
+
+
+def test_restart_marks_interrupted_jobs_failed(tmp_path, monkeypatch):
+    with _client(tmp_path, monkeypatch):
+        url = "https://www.bilibili.com/video/BVexample"
+        assert storage.create_job("pending", url)
+        assert storage.create_job("running", url)
+        storage.update_status("running", status="running", step="fetch")
+        assert storage.create_job("complete", url)
+        storage.update_status("complete", status="done")
+
+    with _client(tmp_path, monkeypatch) as client:
+        for job_id in ("pending", "running"):
+            job = client.get(f"/api/courses/{job_id}").json()
+            assert job["status"] == "failed"
+            assert "重新提交" in job["error"]
+        assert storage.get_job("complete")["status"] == "done"
+
+
+def test_result_write_failure_marks_job_failed(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        jobs_module.pipeline, "process", lambda url, *_args, **_kwargs: _fake_note(url)
+    )
+
+    def fail_save(*_args):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(storage, "save_result", fail_save)
+    with _client(tmp_path, monkeypatch) as client:
+        result = client.post(
+            "/api/courses", json={"url": "https://www.bilibili.com/video/BVexample"}
+        )
+        job = client.get(f"/api/courses/{result.json()['id']}").json()
+        assert job["status"] == "failed"
+        assert job["error"] == "write failed"

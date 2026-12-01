@@ -61,6 +61,15 @@ def init_db() -> None:
         pass
 
 
+def fail_interrupted_jobs() -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    _execute(
+        "UPDATE jobs SET status='failed', step=NULL, progress=NULL, error=?, updated_at=? "
+        "WHERE status IN ('pending', 'running')",
+        ("服务重启中断了任务，请重新提交原链接", now),
+    )
+
+
 def job_dir(job_id: str) -> str:
     path = os.path.join(DATA_DIR, job_id)
     os.makedirs(path, exist_ok=True)
