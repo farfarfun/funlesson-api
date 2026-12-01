@@ -17,10 +17,10 @@ def run_pipeline(job_id: str, url: str) -> None:
 
     try:
         note = pipeline.process(url, storage.job_dir(job_id), on_progress=on_progress)
+        storage.save_result(job_id, note)
     except Exception as e:
         logger.exception("课程处理失败: job_id=%s url=%s", job_id, url)
         storage.update_status(job_id, status="failed", step=None, error=str(e))
         return
 
-    storage.save_result(job_id, note)
     storage.update_status(job_id, status="done", step=None)

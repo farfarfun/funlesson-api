@@ -24,12 +24,18 @@ def test_package_commands_use_uv_tool(monkeypatch) -> None:
     monkeypatch.setattr(
         cli.subprocess,
         "run",
-        lambda command, check: commands.append(command)
-        or type("Result", (), {"returncode": 0})(),
+        lambda command, check: (
+            commands.append(command) or type("Result", (), {"returncode": 0})()
+        ),
     )
     monkeypatch.setattr(cli, "server_stop", lambda: None)
 
-    for arguments in (("upgrade",), ("upgrade", "1.2.3"), ("rollback", "1.2.2"), ("uninstall",)):
+    for arguments in (
+        ("upgrade",),
+        ("upgrade", "1.2.3"),
+        ("rollback", "1.2.2"),
+        ("uninstall",),
+    ):
         result = runner.invoke(cli.app, list(arguments))
         assert result.exit_code == 0, result.output
 
@@ -39,3 +45,20 @@ def test_package_commands_use_uv_tool(monkeypatch) -> None:
         ["uv", "tool", "install", "--force", "funlesson-api==1.2.2"],
         ["uv", "tool", "uninstall", "funlesson-api"],
     ]
+
+
+def test_stop_ignores_stale_identity(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    from funlesson_api import cli
+
+    pid_file = tmp_path / "server.pid"
+    pid_file.write_text(json.dumps({"pid": 100, "identity": "older"}))
+    monkeypatch.setattr(cli, "_server_pid_file", lambda: pid_file)
+    monkeypatch.setattr(cli, "_process_identity", lambda pid: "newer")
+    signal_process = Mock()
+    monkeypatch.setattr(cli.os, "kill", signal_process)
+    cli.server_stop()
+    signal_process.assert_not_called()
+    assert not pid_file.exists()

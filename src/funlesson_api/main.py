@@ -10,6 +10,7 @@ from .api.courses import router as courses_router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     storage.init_db()
+    storage.fail_interrupted_jobs()
     yield
 
 

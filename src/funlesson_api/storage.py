@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 
 DATA_DIR = os.environ.get("FUNLESSON_DATA_DIR", os.path.join(os.getcwd(), "data"))
+MAX_ACTIVE_JOBS = 4
 DB_PATH = os.path.join(DATA_DIR, "jobs.db")
 
 _lock = threading.Lock()
@@ -20,12 +21,12 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-def _execute(sql: str, params: tuple = ()) -> None:
+def _execute(sql: str, params: tuple = ()) -> int:
     with _lock:
         conn = _connect()
         try:
             with conn:
-                conn.execute(sql, params)
+                return conn.execute(sql, params).rowcount
         finally:
             conn.close()
 
@@ -60,6 +61,15 @@ def init_db() -> None:
         pass
 
 
+def fail_interrupted_jobs() -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    _execute(
+        "UPDATE jobs SET status='failed', step=NULL, progress=NULL, error=?, updated_at=? "
+        "WHERE status IN ('pending', 'running')",
+        ("服务重启中断了任务，请重新提交原链接", now),
+    )
+
+
 def job_dir(job_id: str) -> str:
     path = os.path.join(DATA_DIR, job_id)
     os.makedirs(path, exist_ok=True)
@@ -74,12 +84,16 @@ def result_path(job_id: str) -> str:
     return os.path.join(job_dir(job_id), "result.json")
 
 
-def create_job(job_id: str, url: str) -> None:
+def create_job(job_id: str, url: str) -> bool:
     now = datetime.now(timezone.utc).isoformat()
-    _execute(
-        "INSERT INTO jobs (id, url, status, step, error, created_at, updated_at) "
-        "VALUES (?, ?, 'pending', NULL, NULL, ?, ?)",
-        (job_id, url, now, now),
+    return (
+        _execute(
+            "INSERT INTO jobs (id, url, status, step, error, created_at, updated_at) "
+            "SELECT ?, ?, 'pending', NULL, NULL, ?, ? "
+            "WHERE (SELECT COUNT(*) FROM jobs WHERE status IN ('pending', 'running')) < ?",
+            (job_id, url, now, now, MAX_ACTIVE_JOBS),
+        )
+        == 1
     )
 
 

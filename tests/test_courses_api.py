@@ -51,7 +51,7 @@ def test_create_and_fetch_course(tmp_path, monkeypatch):
 
     with _client(tmp_path, monkeypatch) as client:
         create_resp = client.post(
-            "/api/courses", json={"url": "https://example.com/video"}
+            "/api/courses", json={"url": "https://www.bilibili.com/video/BVexample"}
         )
         assert create_resp.status_code == 200
         body = create_resp.json()
@@ -80,7 +80,7 @@ def test_failed_pipeline_reports_error(tmp_path, monkeypatch):
 
     with _client(tmp_path, monkeypatch) as client:
         job_id = client.post(
-            "/api/courses", json={"url": "https://example.com/bad"}
+            "/api/courses", json={"url": "https://www.bilibili.com/video/BVbad"}
         ).json()["id"]
         detail = client.get(f"/api/courses/{job_id}").json()
         assert detail["status"] == "failed"
@@ -105,10 +105,57 @@ def test_asr_progress_percent_is_exposed_and_reset_on_next_step(tmp_path, monkey
 
     with _client(tmp_path, monkeypatch) as client:
         job_id = client.post(
-            "/api/courses", json={"url": "https://example.com/video"}
+            "/api/courses", json={"url": "https://www.bilibili.com/video/BVexample"}
         ).json()["id"]
 
         detail = client.get(f"/api/courses/{job_id}").json()
         assert seen_progress_during_asr["mid"] == 0.42
         assert detail["status"] == "done"
         assert detail["progress"] is None  # outline 步骤把 progress 重置了
+
+
+def test_rejects_unsupported_course_and_full_queue(tmp_path, monkeypatch):
+    with _client(tmp_path, monkeypatch) as client:
+        response = client.post(
+            "/api/courses", json={"url": "https://example.com/video"}
+        )
+        assert response.status_code == 422
+        url = "https://www.bilibili.com/video/BVexample"
+        for index in range(storage.MAX_ACTIVE_JOBS):
+            assert storage.create_job(str(index), url)
+        assert client.post("/api/courses", json={"url": url}).status_code == 429
+
+
+def test_restart_marks_interrupted_jobs_failed(tmp_path, monkeypatch):
+    with _client(tmp_path, monkeypatch):
+        url = "https://www.bilibili.com/video/BVexample"
+        assert storage.create_job("pending", url)
+        assert storage.create_job("running", url)
+        storage.update_status("running", status="running", step="fetch")
+        assert storage.create_job("complete", url)
+        storage.update_status("complete", status="done")
+
+    with _client(tmp_path, monkeypatch) as client:
+        for job_id in ("pending", "running"):
+            job = client.get(f"/api/courses/{job_id}").json()
+            assert job["status"] == "failed"
+            assert "重新提交" in job["error"]
+        assert storage.get_job("complete")["status"] == "done"
+
+
+def test_result_write_failure_marks_job_failed(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        jobs_module.pipeline, "process", lambda url, *_args, **_kwargs: _fake_note(url)
+    )
+
+    def fail_save(*_args):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(storage, "save_result", fail_save)
+    with _client(tmp_path, monkeypatch) as client:
+        result = client.post(
+            "/api/courses", json={"url": "https://www.bilibili.com/video/BVexample"}
+        )
+        job = client.get(f"/api/courses/{result.json()['id']}").json()
+        assert job["status"] == "failed"
+        assert job["error"] == "write failed"
