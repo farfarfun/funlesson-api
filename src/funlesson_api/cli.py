@@ -125,23 +125,40 @@ def _resolve_server_host_port(
     return resolved_host, resolved_port
 
 
-def _read_server_pid() -> int | None:
-    pid_file = _server_pid_file()
-    if not pid_file.exists():
-        return None
+def _process_identity(pid: int) -> str | None:
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            fields = stat.rsplit(") ", 1)[1].split()
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except (OSError, IndexError):
+            return None
+        return None if fields[0] == "Z" else f"{boot}:{fields[19]}"
     try:
-        pid = int(pid_file.read_text().strip())
-    except ValueError:
+        info = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            env={**os.environ, "LC_ALL": "C"},
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    return pid if pid > 1 else None
+    return (info.stdout.strip() or None) if info.returncode == 0 else None
 
 
-def _pid_is_live(pid: int) -> bool:
+def _read_server_process() -> tuple[int, str] | None:
     try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+        record = json.loads(_server_pid_file().read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    pid, identity = record.get("pid"), record.get("identity")
+    if type(pid) is int and pid > 1 and identity and _process_identity(pid) == identity:
+        return pid, identity
+    return None
 
 
 def _resolve_cli_executable() -> str:
@@ -200,9 +217,9 @@ def server_start(
     拉一个子进程跑 `server run`，PID 写到配置目录下的 `server.pid`，输出
     重定向到同目录的 `server.log`。停止/重启见 `server stop` / `server restart`。
     """
-    existing = _read_server_pid()
-    if existing is not None and _pid_is_live(existing):
-        _fail(f"funlesson-api 已在运行（pid {existing}）")
+    existing = _read_server_process()
+    if existing is not None:
+        _fail(f"funlesson-api 已在运行（pid {existing[0]}）")
 
     pid_file = _server_pid_file()
     log_file = _server_log_file()
@@ -224,12 +241,19 @@ def server_start(
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    pid_file.write_text(f"{process.pid}\n")
 
     time.sleep(1)
     if process.poll() is not None:
         pid_file.unlink(missing_ok=True)
         _fail(f"funlesson-api 启动失败，看日志：{log_file}")
+
+    identity = _process_identity(process.pid)
+    if identity is None:
+        process.terminate()
+        _fail(f"无法确认 funlesson-api 进程身份，看日志：{log_file}")
+    temp_file = pid_file.with_suffix(f".{process.pid}.tmp")
+    temp_file.write_text(json.dumps({"pid": process.pid, "identity": identity}))
+    temp_file.replace(pid_file)
 
     _, resolved_port = _resolve_server_host_port(host, port, config)
     _ok(
@@ -241,19 +265,18 @@ def server_start(
 def server_stop() -> None:
     """停止后台运行的 API 服务（发 SIGTERM，等它优雅退出）。"""
     pid_file = _server_pid_file()
-    pid = _read_server_pid()
-    if pid is None:
+    process = _read_server_process()
+    if process is None:
         pid_file.unlink(missing_ok=True)
-        _warn("funlesson-api 未在运行")
+        _warn("funlesson-api 未在运行，或 PID 文件已失效")
         return
-    if not _pid_is_live(pid):
-        pid_file.unlink(missing_ok=True)
-        _warn("PID 文件已失效，已清理")
-        return
-
-    os.kill(pid, signal.SIGTERM)
+    pid, identity = process
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     deadline = time.monotonic() + SERVER_STOP_TIMEOUT_SECONDS
-    while _pid_is_live(pid):
+    while _process_identity(pid) == identity:
         if time.monotonic() >= deadline:
             _fail(
                 f"funlesson-api 在 {SERVER_STOP_TIMEOUT_SECONDS}s 内未退出（pid {pid}）"
@@ -283,9 +306,9 @@ def server_restart(
 @server_app.command("status")
 def server_status() -> None:
     """查看后台服务是否在跑，以及安装的版本号。"""
-    pid = _read_server_pid()
-    if pid is not None and _pid_is_live(pid):
-        _ok(f"运行中（pid {pid}，版本 {__version__}）")
+    process = _read_server_process()
+    if process is not None:
+        _ok(f"运行中（pid {process[0]}，版本 {__version__}）")
     elif _server_pid_file().exists():
         _warn(f"PID 文件失效（{_server_pid_file()}）")
     else:
